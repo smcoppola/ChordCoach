@@ -64,6 +64,14 @@ class CurriculumService(QObject):
                 return m
         return {}
 
+    def get_milestone_meta(self, track_name: str, milestone_id: str) -> dict:
+        """
+        A milestone's full definition from curriculum_tracks.json, including
+        the optional hints the lesson sequencer reads (inversions, hand,
+        pedal_type, progressions, follow_up, suggested_pieces). {} if unknown.
+        """
+        return dict(self._get_milestone_meta(track_name, milestone_id))
+
     def get_milestone_title(self, track_name: str, milestone_id: str) -> str:
         """User-facing accessor to look up a milestone title."""
         if not track_name or not milestone_id:
@@ -143,10 +151,12 @@ class CurriculumService(QObject):
                 "successes_so_far": 0,
             })
 
-        total_steps = sum(b["step_count"] for b in blocks)
+        review_items = self._due_review_items()
+        total_steps = sum(b["step_count"] for b in blocks) + len(review_items)
 
         self._session_plan = {
             "blocks": blocks,
+            "review_items": review_items,
             "total_estimated_steps": total_steps,
             "tracks": list(tracks_used) if tracks_used else ["technique"],
         }
@@ -162,6 +172,19 @@ class CurriculumService(QObject):
         self.curriculumChanged.emit() # Redraw curriculum sidebar with only active tracks
         print(f"CurriculumService: Planned session with {len(blocks)} blocks across {list(tracks_used)}, ~{total_steps} steps")
         return self._session_plan
+
+    # A lesson opens with at most this many due reviews; the rest wait.
+    MAX_REVIEW_CHORDS = 4
+    MAX_REVIEW_SONGS = 1
+
+    def _due_review_items(self) -> list:
+        """Due SM-2 items for a lesson's opening review block, most overdue first."""
+        try:
+            return (self.db.get_due_reviews(item_type="chord", limit=self.MAX_REVIEW_CHORDS)
+                    + self.db.get_due_reviews(item_type="song", limit=self.MAX_REVIEW_SONGS))
+        except Exception as e:
+            print(f"CurriculumService: Review lookup failed: {e}")
+            return []
 
     # ── Curriculum Context for Gemini ─────────────────────────────────
 
@@ -390,7 +413,7 @@ class CurriculumService(QObject):
 
     def _compute_review_queue(self) -> int:
         try:
-            return int(self.db.count_songs_due_for_review(decay_hours=48))
+            return int(self.db.count_due_reviews())
         except Exception as e:
             print(f"CurriculumService: Review queue lookup failed: {e}")
             return 0

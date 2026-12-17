@@ -92,12 +92,12 @@ def service(tmp_user_songs_dir):
 def song(service, tmp_user_songs_dir):
     """Writes the demo record to the isolated songs dir and returns its id."""
     rec = _record()
-    service._save_user_song_record(rec)
+    service.library._save_user_song_record(rec)
     return rec["id"]
 
 
 def _stored(service, song_id):
-    with open(service._user_song_path(song_id)) as f:
+    with open(service.library._user_song_path(song_id)) as f:
         return json.load(f)
 
 
@@ -291,10 +291,10 @@ def test_manual_mode_is_not_re_inferred(service):
     record = _record()
     groups = [{"offset": 0.0, "duration": 1.0, "notes": [(60, "left"), (64, "right")]}]
 
-    service._apply_hand_mode(groups, "manual", record=record)
+    service.library._apply_hand_mode(groups, "manual", record=record)
     assert groups[0]["notes"] == [(60, "left"), (64, "right")]
 
-    service._apply_hand_mode(groups, "auto", record=record)
+    service.library._apply_hand_mode(groups, "auto", record=record)
     assert groups[0]["notes"] == [(60, "right"), (64, "right")]
 
 
@@ -396,13 +396,13 @@ def test_barlines_are_recomputed_for_the_new_end_beat(service, song):
 
 
 def test_saving_invalidates_the_level_cache(service, song):
-    service._level_cache[song] = {"steps": []}
-    service._level_cache[song + "::L2"] = {"steps": []}
+    service.library._level_cache[song] = {"steps": []}
+    service.library._level_cache[song + "::L2"] = {"steps": []}
 
     assert service.save_user_song_notes(song, service.get_user_song_notes(song)) == ""
 
-    assert song not in service._level_cache
-    assert song + "::L2" not in service._level_cache
+    assert song not in service.library._level_cache
+    assert song + "::L2" not in service.library._level_cache
 
 
 # --- Refusals --------------------------------------------------------------
@@ -439,7 +439,7 @@ def test_duplicate_rows_do_not_duplicate_notes(service, song):
 def test_editing_the_song_in_play_is_refused(service, song):
     class _Trainer:
         isActive = True
-        _song_id = song
+        songId = song
 
     service.set_chord_trainer(_Trainer())
     before = _stored(service, song)["steps"]
@@ -453,11 +453,33 @@ def test_editing_the_song_in_play_is_refused(service, song):
 def test_a_different_song_in_play_does_not_block_editing(service, song):
     class _Trainer:
         isActive = True
-        _song_id = "user::other-9"
+        songId = "user::other-9"
 
     service.set_chord_trainer(_Trainer())
 
     assert service.save_user_song_notes(song, service.get_user_song_notes(song)) == ""
+
+
+def test_the_real_trainer_blocks_editing_and_deleting_its_song(qapp, service, song):
+    # The fakes above stand in for the trainer's public surface; this pins
+    # that the real one exposes the song in play the way the guards read it.
+    from logic.services.chord_trainer import ChordTrainerService
+
+    service.library._load_user_songs()  # delete_user_song looks the song up in the library
+    trainer = ChordTrainerService(None, None, None, service)
+    service.set_chord_trainer(trainer)
+    try:
+        trainer.start_song(song + "::L2")  # a difficulty variant still counts
+        assert trainer.isActive
+
+        before = _stored(service, song)["steps"]
+        msg = service.save_user_song_notes(song, service.get_user_song_notes(song))
+        assert "Stop practising" in msg
+        assert _stored(service, song)["steps"] == before
+        assert "Stop practising" in service.delete_user_song(song)
+    finally:
+        trainer.stop_session()
+        trainer._song.engine.stop()
 
 
 def test_difficulty_level_suffix_resolves_to_the_base_song(service, song):
@@ -479,7 +501,7 @@ def test_rows_carry_the_finger_the_strip_colours_by(service, song):
 def test_a_step_without_fingers_still_yields_a_usable_one(service, song):
     rec = _stored(service, song)
     del rec["steps"][0]["fingers"]
-    service._save_user_song_record(rec)
+    service.library._save_user_song_record(rec)
 
     assert _find(service.get_user_song_notes(song), 60)["finger"] == 1
 
@@ -504,7 +526,7 @@ def test_notation_context_falls_back_rather_than_returning_nothing(service):
 def test_a_song_stored_without_a_metre_still_gets_one(service, song, value):
     rec = _stored(service, song)
     rec["time_signatures"] = value
-    service._save_user_song_record(rec)
+    service.library._save_user_song_record(rec)
 
     assert service.get_user_song_notation_context(song)["time_signatures"] == [
         {"offset": 0.0, "numerator": 4, "denominator": 4}
@@ -527,7 +549,7 @@ def test_notation_context_keeps_mid_piece_metre_changes_in_order(service, song):
         {"offset": 8.0, "numerator": 3, "denominator": 4},
         {"offset": 0.0, "numerator": 4, "denominator": 4},
     ]
-    service._save_user_song_record(rec)
+    service.library._save_user_song_record(rec)
 
     signatures = service.get_user_song_notation_context(song)["time_signatures"]
     assert [s["offset"] for s in signatures] == [0.0, 8.0]
@@ -536,3 +558,66 @@ def test_notation_context_keeps_mid_piece_metre_changes_in_order(service, song):
 
 def test_notation_context_resolves_a_difficulty_level_suffix(service, song):
     assert service.get_user_song_notation_context(song + "::L2")["bpm"] == 100.0
+
+
+def test_build_and_extract_preserves_offsets_and_full_barlines(service, tmp_user_songs_dir):
+    time_sigs = [
+        {"offset": 0.0, "numerator": 4, "denominator": 4},
+        {"offset": 12.0, "numerator": 3, "denominator": 4},
+    ]
+    groups = [
+        {"offset": 0.0, "duration": 1.0, "notes": [(65, "right")]},
+        {"offset": 1.25, "duration": 0.75, "notes": [(50, "left"), (67, "right")]},
+        # Gap across beat 4.0 (previously caused makeNotation to create only Measure 2 at 4.0)
+        {"offset": 5.25, "duration": 0.75, "notes": [(67, "right")]},
+        {"offset": 6.75, "duration": 0.5, "notes": [(48, "left"), (67, "right")]},
+        # Overlapping same-hand durations before _trim_hand_overlaps
+        {"offset": 8.0, "duration": 1.5, "notes": [(60, "right")]},
+        {"offset": 8.75, "duration": 0.5, "notes": [(62, "right")]},
+        # Past mid-piece 3/4 time signature at 12.0
+        {"offset": 15.0, "duration": 1.0, "notes": [(72, "right")]},
+    ]
+
+    score, _kn, _ks = service._build_score_from_groups(groups, time_signatures=time_sigs)
+    steps, barlines, _meta = service._extract_steps_from_score(score)
+
+    played = {round(s["offset"], 4): sorted(s["pitches"]) for s in steps if s["pitches"]}
+    expected = {round(g["offset"], 4): sorted(p for p, _h in g["notes"]) for g in groups}
+    assert played == expected
+    assert barlines == [4.0, 8.0, 12.0, 15.0]
+
+    # get_user_song_barlines repairs a truncated stored barline list via migrate_record
+    rec = _record("user::truncated-1")
+    rec["time_signatures"] = time_sigs
+    rec["barlines"] = [4.0]
+    rec["steps"] = steps
+    service.library._save_user_song_record(rec)
+
+    assert service.get_user_song_barlines("user::truncated-1") == [4.0, 8.0, 12.0, 15.0]
+
+
+# --- Deleting ----------------------------------------------------------------
+
+def test_deleting_a_note_removes_it_from_steps_and_quantized_groups(service, song):
+    rows = service.get_user_song_notes(song)
+    _find(rows, 64)["deleted"] = True
+    _find(rows, 48)["deleted"] = True
+
+    assert service.save_user_song_notes(song, rows) == ""
+
+    stored = _stored(service, song)
+    assert [s["offset"] for s in stored["steps"]] == [0.0]
+    assert stored["steps"][0]["pitches"] == [60]
+    assert stored["quantized_groups"][0]["notes"] == [[60, "right"]]
+
+
+def test_deleting_every_note_in_a_song_is_refused(service, song):
+    rows = service.get_user_song_notes(song)
+    before = _stored(service, song)["steps"]
+    for r in rows:
+        r["deleted"] = True
+
+    msg = service.save_user_song_notes(song, rows)
+
+    assert "at least one note" in msg
+    assert _stored(service, song)["steps"] == before
