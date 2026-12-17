@@ -15,6 +15,7 @@ from logic.utils.step_schema import (
     groups_from_steps,
     barlines_are_truncated,
 )
+from logic.utils.difficulty import DIFFICULTY_ALGO
 from core.bootstrap import get_user_data_dir
 
 USER_SONG_PREFIX = "user::"
@@ -189,6 +190,13 @@ class SongLibrary(QObject):
                             json.dump(rec, f_out, indent=2)
                     else:
                         rec = migrate_record(rec)
+                    # Grades from an older scorer are recomputed once and kept.
+                    if rec.get("difficulty_algo") != DIFFICULTY_ALGO:
+                        before = rec.get("level")
+                        self._regrade(rec)
+                        with open(json_path, "w") as f_out:
+                            json.dump(rec, f_out, indent=2)
+                        print(f"SongLibrary: Regraded '{rec['title']}': {before} -> {rec['level']}")
                     self._user_songs.append({
                         "id": rec["id"],
                         "title": rec["title"],
@@ -283,8 +291,6 @@ class SongLibrary(QObject):
         if not steps:
             raise ValueError("No notation steps could be generated from this file")
 
-        difficulty = self._score_difficulty(steps)
-        level = f"Grade {difficulty}"
         slug = re.sub(r'[^a-z0-9]+', '-', quantized["title"].lower()).strip('-') or "song"
         song_id = f"{self.USER_SONG_PREFIX}{slug}-{int(time.time())}"
 
@@ -296,7 +302,6 @@ class SongLibrary(QObject):
             "id": song_id,
             "title": quantized["title"],
             "artist": "Imported MIDI",
-            "level": level,
             "key": key_name,
             "key_sharps": key_sharps,
             "bpm": quantized["bpm"],
@@ -315,6 +320,7 @@ class SongLibrary(QObject):
             "source_file": path,
             "imported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
+        self._regrade(record)
         return self._finalize_import(record, path)
 
     def _do_import_musicxml(self, path: str):
@@ -334,8 +340,6 @@ class SongLibrary(QObject):
         if hasattr(score, 'metadata') and score.metadata and score.metadata.title:
             title = score.metadata.title
 
-        difficulty = self._score_difficulty(steps)
-        level = f"Grade {difficulty}"
         slug = re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-') or "song"
         song_id = f"{self.USER_SONG_PREFIX}{slug}-{int(time.time())}"
 
@@ -346,7 +350,6 @@ class SongLibrary(QObject):
             "id": song_id,
             "title": title,
             "artist": getattr(score.metadata, 'composer', 'Imported MusicXML') if hasattr(score, 'metadata') and score.metadata else "Imported MusicXML",
-            "level": level,
             "key": key_name,
             "key_sharps": key_sharps,
             "bpm": extra_meta["tempo_map"][0]["bpm"] if extra_meta.get("tempo_map") else 100.0,
@@ -365,6 +368,7 @@ class SongLibrary(QObject):
             "source_file": path,
             "imported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
+        self._regrade(record)
         return self._finalize_import(record, path)
 
     def _finalize_import(self, record: dict, source_path: str):
@@ -571,7 +575,21 @@ class SongLibrary(QObject):
         record["steps"] = steps
         record["barlines"] = barlines
         record["hand_algo"] = HAND_ALGO_VERSION
+        # Which hand plays what is part of how hard it is.
+        self._regrade(record)
         return migrate_record(record)
+
+    def _regrade(self, record: dict) -> bool:
+        """
+        Sets the record's "Grade N" level from its steps and tempo, stamped with
+        the scorer version that produced it. True if the level changed.
+        """
+        tempo_map = record.get("tempo_map") or [{"offset": 0.0, "bpm": float(record.get("bpm") or 100.0)}]
+        level = f"Grade {self._score_difficulty(record.get('steps') or [], tempo_map)}"
+        changed = record.get("level") != level
+        record["level"] = level
+        record["difficulty_algo"] = DIFFICULTY_ALGO
+        return changed
 
     def _save_user_song_record(self, record: dict):
         record = migrate_record(record)
@@ -642,7 +660,8 @@ class SongLibrary(QObject):
             for k in keys_to_del:
                 self._level_cache.pop(k, None)
 
-            self._update_user_song_entry(song_id, hand_mode=mode)
+            self._update_user_song_entry(song_id, hand_mode=mode, level=record["level"])
+            self.userSongsChanged.emit()
             print(f"SongLibrary: Hand mode for '{record.get('title')}' set to '{mode}'")
         except Exception as e:
             print(f"SongLibrary: Failed to set hand mode: {e}")
@@ -889,6 +908,7 @@ class SongLibrary(QObject):
         record["barlines"] = compute_barlines(record.get("time_signatures") or [], end_beat)
         if hand_changed:
             record["hand_mode"] = "manual"
+        self._regrade(record)
 
         try:
             self._save_user_song_record(record)
@@ -899,6 +919,7 @@ class SongLibrary(QObject):
         self._invalidate_level_cache(base_id)
         if hand_changed:
             self._update_user_song_entry(base_id, hand_mode="manual")
+        self._update_user_song_entry(base_id, level=record["level"])
         self.userSongsChanged.emit()
         print(f"SongLibrary: Saved {expected} edited notes for '{record.get('title')}'")
         return ""

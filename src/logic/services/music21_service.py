@@ -470,43 +470,10 @@ class Music21Service(QObject):
 
         return score, key_name, key_sharps
 
-    def _score_difficulty(self, steps: list) -> int:
-        # Rest-only steps are notation, not events the hands have to execute, and
-        # every term below reads them as one: a 0-note chord, a step with no hands,
-        # and an onset that splits one real gap into two shorter ones. Score
-        # extraction is rest-dense (_build_score_from_groups fills gaps per hand
-        # and makeNotation completes measures), so this is not a rounding matter.
-        steps = [s for s in steps if s.get('pitches')]
-        if not steps:
-            return 1
-        onset_diffs = []
-        for i in range(1, len(steps)):
-            d = steps[i]['offset'] - steps[i - 1]['offset']
-            if d > 0:
-                onset_diffs.append(d)
-        avg_gap = (sum(onset_diffs) / len(onset_diffs)) if onset_diffs else 1.0
-        events_per_beat = (1.0 / avg_gap) if avg_gap > 0 else 1.0
-
-        chord_sizes = [len(s['pitches']) for s in steps]
-        avg_chord_size = (sum(chord_sizes) / len(chord_sizes)) if chord_sizes else 1.0
-
-        polyphonic_count = sum(1 for s in steps if len(set(s['hands'])) > 1 or len(s['pitches']) > 2)
-        poly = polyphonic_count / len(steps)
-
-        both_hands_count = sum(1 for s in steps if "right" in s['hands'] and "left" in s['hands'])
-        both_hands = both_hands_count / len(steps)
-
-        spans = []
-        for s in steps:
-            for h_tag in ("right", "left"):
-                hp = [p for p, h in zip(s['pitches'], s['hands']) if h == h_tag]
-                if len(hp) >= 2:
-                    spans.append(max(hp) - min(hp))
-        wide = (sum(1 for sp in spans if sp > 12) / len(spans)) if spans else 0.0
-
-        raw = (1.0 + min(events_per_beat, 3.0) * 1.2 + (avg_chord_size - 1.0) * 0.5
-               + poly * 1.5 + both_hands * 1.5 + wide * 1.5)
-        return max(1, min(10, round(raw)))
+    def _score_difficulty(self, steps: list, tempo_map=None) -> int:
+        """The piece's grade, 1–10 (see logic.utils.difficulty)."""
+        from logic.utils.difficulty import score_difficulty
+        return score_difficulty(steps, tempo_map)
 
     # ── The corpus browser (CorpusCatalog) ───────────────────────────
 
