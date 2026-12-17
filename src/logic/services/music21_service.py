@@ -953,7 +953,9 @@ class Music21Service(QObject):
                     m_curr.append(el)
                     last_off = off + dur
 
-            part_obj.append(m_curr)
+            # insert, not append: append() places the measure after the latest element
+            # in the part, so a mid-piece time signature would push every note late.
+            part_obj.insert(0.0, m_curr)
 
         score.append(p_rh)
         score.append(p_lh)
