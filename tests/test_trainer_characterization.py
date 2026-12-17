@@ -57,14 +57,22 @@ class StubPlayback:
 
 def three_step_song():
     """Three right-hand steps: C+E, then D, then E+G."""
-    pitch_sets = [[C4, E4], [D4], [E4, G4]]
+    return song_of([C4, E4], [D4], [E4, G4])
+
+
+def song_of(*pitch_sets, ties=None):
+    """
+    A song of one-beat right-hand steps, one per pitch set. `ties` maps a
+    step index to that step's per-pitch tie types.
+    """
     steps = []
     for i, pitches in enumerate(pitch_sets):
         n = len(pitches)
         steps.append({
-            "offset": float(i), "duration": 1.0, "pitches": pitches,
+            "offset": float(i), "duration": 1.0, "pitches": list(pitches),
             "hands": ["right"] * n, "fingers": [1] * n, "durations": [1.0] * n,
-            "spellings": [None] * n, "ties": [None] * n, "beams": [None] * n,
+            "spellings": [None] * n, "beams": [None] * n,
+            "ties": (ties or {}).get(i, [None] * n),
         })
     return {
         "steps": steps, "title": "Three Steps", "composer": "Test", "key": "C major",
@@ -343,22 +351,73 @@ def test_song_advances_as_soon_as_each_step_is_played(trainer):
     assert trainer.scrollBeat == 1.0
 
 
-def test_song_tolerates_a_note_held_over_from_the_last_step(trainer):
-    """
-    Holding E from the first step while playing D is not a mistake, but the
-    step only completes once the held-over note is let go: completion needs
-    the held keys to equal the step exactly.
-    """
+def test_song_step_completes_on_the_press_when_playing_legato(trainer):
+    """Holding E from the first step while playing D neither blocks nor counts."""
     trainer.start_song("user::three-steps")
     press(trainer, C4, E4)
     release(trainer, C4)
     press(trainer, D4)  # E4 still down
     assert not trainer.mistakeActive
     assert trainer._song.wrong_notes == 0
+    assert trainer.targetPitches == [E4, G4]
+
+
+def test_song_note_sustained_under_a_moving_part_never_blocks(trainer):
+    """
+    A long note held through later steps (Hedwig's Theme: a right-hand B held
+    while the left hand comes in under it) must not have to be let go.
+    """
+    trainer.music21.song = song_of([B4], [G4], [E4], [C4])
+    trainer.start_song("user::sustained")
+    press(trainer, B4)            # held for the rest of the song
+    press(trainer, G4)
+    release(trainer, G4)
+    press(trainer, E4)
+    release(trainer, E4)
+    assert trainer.targetPitches == [C4]
+    assert not trainer.mistakeActive
+    press(trainer, C4)
+    assert trainer.isSongCompleted
+    assert trainer._song.wrong_notes == 0
+
+
+def test_song_wrong_key_held_down_holds_the_step_back(trainer):
+    trainer.start_song("user::three-steps")
+    press(trainer, B4)
+    press(trainer, C4, E4)
+    assert trainer.mistakeActive
+    assert trainer.targetPitches == [C4, E4]
+
+    release(trainer, B4)
     assert trainer.targetPitches == [D4]
 
-    release(trainer, E4)
-    assert trainer.targetPitches == [E4, G4]
+
+def test_song_repeated_note_must_be_struck_again(trainer):
+    trainer.music21.song = song_of([C4], [C4], [D4])
+    trainer.start_song("user::repeat")
+    press(trainer, C4)
+    assert trainer.targetPitches == [C4]
+    release(trainer, C4)
+    assert trainer.scrollBeat == 1.0  # letting go is not playing it again
+    press(trainer, C4)
+    assert trainer.targetPitches == [D4]
+
+
+def test_song_tie_continuation_is_held_not_struck(trainer):
+    """A tied note carried into a chord only has to stay down."""
+    trainer.music21.song = song_of([C4], [C4, E4], [D4],
+                                   ties={0: ["start"], 1: ["stop", None]})
+    trainer.start_song("user::tie")
+    press(trainer, C4)
+    press(trainer, E4)  # C4 still down from its first beat
+    assert trainer.targetPitches == [D4]
+
+
+def test_song_step_of_only_tie_continuations_is_skipped(trainer):
+    trainer.music21.song = song_of([C4], [C4], [D4], ties={0: ["start"], 1: ["stop"]})
+    trainer.start_song("user::tie-only")
+    press(trainer, C4)
+    assert trainer.targetPitches == [D4]
 
 
 def test_song_counts_wrong_notes(trainer):

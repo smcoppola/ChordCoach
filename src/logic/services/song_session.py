@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import TYPE_CHECKING, Dict, List
+from typing import TYPE_CHECKING, Dict, List, Set
 
 from PySide6.QtCore import QTimer  # type: ignore
 
@@ -58,6 +58,16 @@ class SongSession:
         self.note_states: List[str] = []       # aligned with the trainer's scrolling notes
         self.sn_index: List[int] = []          # engine note index → scrolling-notes index
         self.loop_only: bool = False
+
+        # ── Self-paced step matching (see SongApplication.check_input) ──
+        # The notes the current step attacks: its pitches minus tie
+        # continuations, which are held over rather than struck again.
+        self.step_attacks: Set[int] = set()
+        # Keys struck since the current step began.
+        self.struck: Set[int] = set()
+        # Keys that were right when pressed. Still holding one never blocks a
+        # later step: that is legato, or a note sustained under moving parts.
+        self.carried: Set[int] = set()
 
         self.engine = RhythmEngine(trainer)
         self.engine.beatChanged.connect(self.on_rhythm_beat)
@@ -286,6 +296,7 @@ class SongSession:
             self.note_states = []
             self.sn_index = []
             self._t.songNoteStatesChanged.emit()
+            self.carried = set()
             # Set up the first step
             self.advance_step()
 
@@ -338,9 +349,10 @@ class SongSession:
         never had pitches at all is a rest-only offset: both song loaders emit
         one wherever a rest starts with no note sounding under it, and the
         self-paced advance would otherwise park on it forever waiting for a
-        chord the keyboard cannot produce.
+        chord the keyboard cannot produce. A step whose notes are all tie
+        continuations is dropped for the same reason: it strikes nothing.
 
-        Dropping both here rather than in advance_step keeps `index`
+        Dropping them here rather than in advance_step keeps `index`
         arithmetic — including end-of-song detection — over a list in which
         every entry is playable. PlaybackService and `end_beat` are
         computed upstream from the unfiltered steps, so the accompaniment and
@@ -354,23 +366,34 @@ class SongSession:
             if not pitches:
                 continue
 
-            if want is None:
-                out.append(step)
-                continue
+            if want is not None:
+                hands = step.get("hands", [])
+                keep = [i for i in range(len(pitches))
+                        if (hands[i] if i < len(hands) else "right") == want]
+                if not keep:
+                    continue
 
-            hands = step.get("hands", [])
-            keep = [i for i in range(len(pitches))
-                    if (hands[i] if i < len(hands) else "right") == want]
-            if not keep:
-                continue
+                new_step = dict(step)
+                for key in self.PER_PITCH_STEP_KEYS:
+                    vals = step.get(key)
+                    if isinstance(vals, list) and len(vals) == len(pitches):
+                        new_step[key] = [vals[i] for i in keep]
+                step = new_step
 
-            new_step = dict(step)
-            for key in self.PER_PITCH_STEP_KEYS:
-                vals = step.get(key)
-                if isinstance(vals, list) and len(vals) == len(pitches):
-                    new_step[key] = [vals[i] for i in keep]
-            out.append(new_step)
+            # A step made only of tie continuations strikes nothing: the notes
+            # are already down, so there is nothing to wait for.
+            if not self.attacks_of(step):
+                continue
+            out.append(step)
         return out
+
+    @staticmethod
+    def attacks_of(step) -> Set[int]:
+        """The pitches a step strikes: all of them except tie continuations."""
+        pitches = step.get("pitches") or []
+        ties = step.get("ties") or []
+        return {p for i, p in enumerate(pitches)
+                if (ties[i] if i < len(ties) else None) not in ("stop", "continue")}
 
     def build_rhythm_notes(self, scrolling_notes):
         """
@@ -651,8 +674,11 @@ class SongSession:
         self._t._target_fingers = step.get('fingers', [1] * len(self._t._target_pitches))
         self._t.targetFingersChanged.emit()
         
-        # Exact match required for songs, but intervals are meaningless here
+        # Songs match on exact pitches (SongApplication.check_input); intervals
+        # are meaningless here.
         self._t._target_intervals = set()
+        self.step_attacks = self.attacks_of(step)
+        self.struck = set()
         
         # Advance the playhead in the UI
         self._t._set_stepped_scroll_beat(float(step['offset']))
