@@ -15,6 +15,7 @@ import pytest
 from logic.services.curriculum_service import CurriculumService
 from logic.services.database_manager import DatabaseManager
 from logic.services.music21_service import Music21Service
+from logic.utils.difficulty import DIFFICULTY_ALGO
 
 
 # ── helpers ─────────────────────────────────────────────────────────
@@ -39,6 +40,8 @@ def _write_song(user_dir, slug, title="A Song", level="Grade 3"):
             "ties": [None], "beams": [[]], "rests": [],
         }],
         "quantized_groups": [{"offset": 0.0, "duration": 1.0, "notes": [[60, "right"]]}],
+        # Stamped with the current scorer so the level above is kept as given.
+        "difficulty_algo": DIFFICULTY_ALGO,
     }
     with open(user_dir / f"{slug}.json", "w") as f:
         json.dump(record, f)

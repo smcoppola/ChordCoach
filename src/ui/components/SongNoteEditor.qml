@@ -553,8 +553,8 @@ Popup {
             }
 
             // Barlines and bar numbers. Drawn here rather than by the engine:
-            // the enhanced style skips barline items entirely, and nothing in
-            // notation_view.py numbers a bar.
+            // NotationWindow.qml sends no barline items to stripNotation, and
+            // nothing in notation_view.py numbers a bar.
             Repeater {
                 model: editor.stripBarlines
 
@@ -562,6 +562,7 @@ Popup {
                     readonly property real lineX: stripFrame.noteStartX
                                                   + (modelData.beat - stripNotation.scrollBeat) * stripFrame.pixelsPerBeat
                     readonly property bool isCurrent: modelData.bar === editor.stripBar
+                    readonly property bool isEnhanced: stripNotation.notationStyle === "enhanced"
 
                     visible: lineX >= stripFrame.width * 0.15 && lineX <= stripFrame.width
 
@@ -571,13 +572,13 @@ Popup {
                         width: Math.max(1, editor.uiScale)
                         height: (stripFrame.bassCenterY - stripFrame.trebleCenterY)
                                 + (stripFrame.lineSpacing * 4.0)
-                        color: parent.isCurrent ? editor.accent : "#999999"
+                        color: parent.isCurrent ? editor.accent : (parent.isEnhanced ? "#111111" : "#999999")
                     }
                     Text {
                         x: parent.lineX + 3 * editor.uiScale
                         y: stripFrame.trebleCenterY - (stripFrame.lineSpacing * 4.4)
                         text: modelData.bar
-                        color: parent.isCurrent ? editor.accent : "#999999"
+                        color: parent.isCurrent ? editor.accent : (parent.isEnhanced ? "#444444" : "#999999")
                         font.pixelSize: 10 * editor.uiScale
                         font.bold: parent.isCurrent
                     }

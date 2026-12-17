@@ -50,6 +50,7 @@ Rectangle {
 
     // Replace the existing notationStyle property with this direct binding
     property string notationStyle: appState ? appState.settingsService.notationStyle.toLowerCase() : "enhanced"
+    readonly property bool isEnhanced: notationStyle === "enhanced"
 
     // Do the same for color mode
     property string notationColorMode: appState ? appState.settingsService.notationColorMode.toLowerCase() : "pedagogical"
@@ -324,15 +325,48 @@ Rectangle {
             }
             return root.noteStartX - (100 * mainWindow.uiScale);
         }
-        y: parent.height * 0.1
-        width: Math.max(1, 1.8 * mainWindow.uiScale)
-        height: parent.height * 0.8
+        y: root.isEnhanced ? (root.trebleCenterY - root.lineSpacing * 2.0) : (parent.height * 0.1)
+        width: root.isEnhanced ? Math.max(2.5, 3.0 * mainWindow.uiScale) : Math.max(1, 1.8 * mainWindow.uiScale)
+        height: root.isEnhanced
+                ? ((root.bassCenterY - root.trebleCenterY) + root.lineSpacing * 4.0)
+                : (parent.height * 0.8)
         visible: root.displayMode === "evaluation" || root.isScrollingMode
-        color: "#4CAF50"
-        radius: width / 2
+        color: root.isEnhanced ? "#6FC23E" : "#4CAF50"
+        radius: root.isEnhanced ? 0 : (width / 2)
         z: 1000
         
         Behavior on x { NumberAnimation { duration: 250; easing.type: Easing.OutCubic } }
+    }
+
+    // 3.1 Stationary playhead dots on each staff's middle line (Enhanced only)
+    Rectangle {
+        id: treblePlayheadDot
+        readonly property real dotSize: Math.max(10, root.lineSpacing * 0.8)
+        width: dotSize
+        height: dotSize
+        radius: dotSize / 2
+        anchors.horizontalCenter: playheadLine.horizontalCenter
+        y: root.trebleCenterY - height / 2
+        visible: root.isEnhanced && playheadLine.visible
+        color: "#FFFFFF"
+        border.color: "#A0A4A8"
+        border.width: 1.5 * mainWindow.uiScale
+        z: 1001
+    }
+
+    Rectangle {
+        id: bassPlayheadDot
+        readonly property real dotSize: Math.max(10, root.lineSpacing * 0.8)
+        width: dotSize
+        height: dotSize
+        radius: dotSize / 2
+        anchors.horizontalCenter: playheadLine.horizontalCenter
+        y: root.bassCenterY - height / 2
+        visible: root.isEnhanced && playheadLine.visible
+        color: "#FFFFFF"
+        border.color: "#A0A4A8"
+        border.width: 1.5 * mainWindow.uiScale
+        z: 1001
     }
 
     // 3.5 Sustain Pedal Notation

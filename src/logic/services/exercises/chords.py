@@ -188,12 +188,43 @@ class SongApplication(Exercise):
         # Songs leave the target intervals empty, so mistakes are counted
         # here. Previous-step pitches are tolerated for legato playing.
         t = self._t
-        if pitch not in t._target_pitches and pitch not in t._prev_target_pitches:
-            t._song.wrong_notes += 1
+        song = t._song
+        if pitch in t._target_pitches:
+            song.struck.add(pitch)
+            song.carried.add(pitch)
+        elif pitch in t._prev_target_pitches:
+            song.carried.add(pitch)
+        else:
+            song.carried.discard(pitch)
+            song.wrong_notes += 1
+
+    def check_input(self):
+        """
+        A step is played once every note it attacks has been struck since it
+        began and is down. Other keys may stay down if they were right when
+        pressed — the last note under a legato line, or a long note sustained
+        while another part moves — so a song never waits for a release the
+        music does not ask for. A wrong key that is down still holds it back.
+        """
+        t = self._t
+        song = t._song
+        if not t._target_pitches or t._waiting_for_release:
+            return
+
+        held = set(t._active_pitches)
+        if not song.step_attacks <= (held & song.struck):
+            return
+        target = set(t._target_pitches)
+        if any(p not in target and p not in song.carried for p in held):
+            return
+
+        now_ms = t._now() * 1000.0
+        t._is_simultaneous = t._first_note_time > 0 and now_ms - t._first_note_time < 150
+        t._complete_chord()
 
     def mistake_active(self) -> bool:
         t = self._t
-        allowed = set(t._target_pitches) | set(t._prev_target_pitches)
+        allowed = set(t._target_pitches) | t._song.carried
         return any(p not in allowed for p in t._active_pitches)
 
     def on_keys_released(self):

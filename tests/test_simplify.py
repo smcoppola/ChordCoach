@@ -62,11 +62,11 @@ def test_gap_filling_rests_produce_pitchless_steps(tmp_user_songs_dir):
 
 def test_difficulty_ignores_pitchless_steps(tmp_user_songs_dir):
     """
-    Rests are engraving, not work for the hands. Counting them dragged
-    avg_chord_size and the polyphony ratios down while splitting real onset
-    gaps into shorter ones, so a grade partly measured how a piece was notated
-    rather than how hard it is to play. This fixture — six-note block chords in
-    both hands — swung two grades, 5 instead of 7.
+    Rests are engraving, not work for the hands. Counting them split real
+    onset gaps into shorter ones and diluted every per-step ratio, so a grade
+    partly measured how a piece was notated rather than how hard it is to
+    play. This fixture — six-note block chords in both hands — once swung two
+    grades that way.
     """
     service = Music21Service()
     steps = _sparse_block_chord_steps(service)
@@ -74,5 +74,6 @@ def test_difficulty_ignores_pitchless_steps(tmp_user_songs_dir):
     assert len(played_only) < len(steps)
 
     assert service._score_difficulty(steps) == service._score_difficulty(played_only)
-    # Pinned so a regression shows up as a grade, not just an equality.
-    assert service._score_difficulty(steps) == 7
+    # Pinned so a regression shows up as a grade, not just an equality. Four
+    # slow block chords a bar apart: chords and hands together, nothing else.
+    assert service._score_difficulty(steps) == 3
