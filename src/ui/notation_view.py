@@ -13,8 +13,8 @@ import logging
 import time
 from PySide6.QtCore import Qt, Property, Signal, QRectF, QPointF
 from PySide6.QtGui import (
-    QPainter, QColor, QPen, QFont, QFontDatabase, QBrush, QPolygonF,
-    QPainterPath, QFontMetricsF, QLinearGradient, QRawFont,
+    QPainter, QColor, QPen, QFont, QFontDatabase, QFontInfo, QBrush, QPolygonF,
+    QPainterPath, QFontMetricsF, QRawFont, QTransform,
 )
 from PySide6.QtQuick import QQuickPaintedItem
 
@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 # constants are the contract that makes that guarantee provable; see
 # tests/test_notation_labels.py.
 
-MIN_LABEL_PX = 10.0         # absolute floor for a legible Inter Bold glyph
+MIN_LABEL_PX = 10.0         # absolute floor for a legible Inter ExtraBold glyph
 # Preferred label pixel size, as a fraction of capsule height. Above 1.0 because
 # a pixel size is an em and these labels are caps with no descenders: their ink
 # is about 0.73 em, so an em a little taller than the capsule still sits inside
@@ -38,9 +38,17 @@ DARK_LABEL = "#14181F"
 LIGHT_LABEL = "#FFFFFF"
 # Fill for a note the playhead has passed, and for a hit note in rhythm mode.
 DONE_GREY = "#888888"
+MISS_COLOR = "#DC001C"
 LUMINANCE_THRESHOLD = 0.179  # WCAG crossover between dark-on-light and light-on-dark
-PAPER_COLOR = "#fcfcfc"      # matches EnhancedSheetMusic.qml background
+PAPER_COLOR = "#fcfcfc"      # matches EnhancedSheetMusic.qml background (Traditional)
+ENHANCED_BG = "#E6E6E6"
+ENHANCED_STAFF_FILL = "#FFFFFF"
+ENHANCED_LINE_COLOR = "#1A1A1A"
+ENHANCED_BARLINE_COLOR = "#111111"
+ENHANCED_CLEF_COLOR = "#111111"
 LABEL_FONT_FAMILY = "Inter"
+LABEL_FONT_WEIGHT = QFont.Weight.ExtraBold
+ACCIDENTAL_HEIGHT_RATIO = 0.55  # accidental ink height / letter cap height
 OUTSIDE_LABEL_MAX_ROWS = 4   # after this many collision bumps we draw anyway
 
 # --- Grand staff geometry --------------------------------------------------
@@ -95,9 +103,9 @@ def label_color_for(fill: QColor) -> QColor:
     styles, so the requirement moved from the label onto the fills: a capsule
     colour must now be dark enough to carry white text.
 
-    The labels are Inter Bold at roughly 1.1x the capsule height — large text by
-    WCAG, so the bar is 3.0:1. tests/test_notation_labels.py enforces it against
-    the lightest end of the capsule gradient, which is the worst case.
+    The labels are Inter ExtraBold at roughly 1.1x the capsule height — large
+    text by WCAG, so the bar is 3.0:1. tests/test_notation_labels.py enforces
+    it against the flat capsule fill.
 
     `fill` is kept in the signature: it is the seam this decision lives behind,
     and the contrast tests call through it.
@@ -159,11 +167,13 @@ class NotationView(QQuickPaintedItem):
         self._label_metrics_cache: dict[float, QFontMetricsF] = {}
         self._label_advance_cache: dict[tuple[str, float], float] = {}
         self._label_tight_cache: dict[tuple[str, float], QRectF] = {}
+        self._label_path_cache: dict[tuple[str, float], QPainterPath] = {}
+        self._accidental_glyph_cache: dict[tuple[str, float], tuple[QPainterPath, QRectF]] = {}
         self._smufl_font_cache: dict[int, QFont] = {}
         self._glyph_path_cache: dict[tuple[str, int], QPainterPath] = {}
-        self._capsule_path_cache: dict[tuple[int, int], tuple[QPainterPath, QPainterPath | None]] = {}
+        self._capsule_path_cache: dict[tuple[int, int], QPainterPath] = {}
         self._shade_cache: dict[tuple[int, int], QColor] = {}
-        self._capsule_brush_cache: dict[tuple[int, int, bool], QBrush] = {}
+        self._capsule_brush_cache: dict[int, QBrush] = {}
         self._label_accidentals_ok: bool | None = None
 
         # Beat-space layout caches, one per scrolling array. See _ensure_layout:
@@ -178,15 +188,13 @@ class NotationView(QQuickPaintedItem):
 
         # Finger colours for the enhanced capsules. Every label on these is
         # white, so each one has to be dark enough to carry white text at 3.0:1
-        # measured against the light end of the capsule gradient — see
-        # label_color_for. Green and blue are the Material 700 shades rather
-        # than 500 for exactly that reason.
+        # measured against the flat capsule fill — see label_color_for.
         self._pedagogical_colors = {
-            "1": "#388E3C",  # thumb  — green 700
-            "2": "#FFB300",  # index  — amber 600
-            "3": "#9C27B0",  # middle — purple 500
-            "4": "#1976D2",  # ring   — blue 700
-            "5": "#F44336",  # little — red 500
+            "1": "#1E9D64",  # thumb  — emerald (3.46:1 with white)
+            "2": "#FFB000",  # index  — amber (accepted exception, 1.83:1)
+            "3": "#7448FF",  # middle — indigo-purple (5.11:1)
+            "4": "#2E86F5",  # ring   — blue (3.59:1)
+            "5": "#EB4966",  # little — coral-red (3.70:1)
         }
         
         # SMuFL Codepoints (Bravura)
@@ -198,6 +206,8 @@ class NotationView(QQuickPaintedItem):
         self.GLYPH_SHARP = "\uE262"
         self.GLYPH_FLAT = "\uE260"
         self.GLYPH_NATURAL = "\uE261"
+        self.GLYPH_DOUBLE_SHARP = "\uE263"
+        self.GLYPH_DOUBLE_FLAT = "\uE264"
         self.GLYPH_REST_WHOLE = "\uE4E3"
         self.GLYPH_REST_HALF = "\uE4E4"
         self.GLYPH_REST_QUARTER = "\uE4E5"
@@ -681,13 +691,20 @@ class NotationView(QQuickPaintedItem):
     #      falls back to outside placement rather than giving up
     #   5. accidental glyphs degrade to ASCII if the font lacks them
 
+    _ACCIDENTAL_TO_SMUFL = {
+        "♯": "\uE262",
+        "♭": "\uE260",
+        "𝄪": "\uE263",
+        "𝄫": "\uE264",
+    }
+
     def _label_pad_x(self, s: float) -> float:
         """Horizontal breathing room between the label and the capsule rim."""
         return max(2.0, s * 0.20)
 
     def _capsule_gap(self, s: float) -> float:
         """Gap subtracted from a note's full duration so adjacent notes read as separate."""
-        return max(2.0, s * 0.25)
+        return max(2.0, s * 0.14)
 
     def _quantize_px(self, px: float) -> float:
         """Snaps a pixel size to the cache quantum, never below the legibility floor."""
@@ -695,12 +712,14 @@ class NotationView(QQuickPaintedItem):
         return max(MIN_LABEL_PX, snapped)
 
     def _label_font(self, px: float) -> QFont:
-        """Returns a cached bold label font at the given pixel size."""
+        """Returns a cached ExtraBold label font at the given pixel size."""
         font = self._label_font_cache.get(px)
         if font is None:
             font = QFont(LABEL_FONT_FAMILY)
             font.setPixelSize(max(1, round(px)))
-            font.setWeight(QFont.Weight.Bold)
+            font.setWeight(LABEL_FONT_WEIGHT)
+            if QFontInfo(font).weight() < int(LABEL_FONT_WEIGHT):
+                font.setWeight(QFont.Weight.Bold)
             self._label_font_cache[px] = font
         return font
 
@@ -712,91 +731,154 @@ class NotationView(QQuickPaintedItem):
             self._label_metrics_cache[px] = fm
         return fm
 
+    @staticmethod
+    def _split_label(text: str) -> tuple[str, str]:
+        """Splits a note label into (base_text, musical_accidental_char)."""
+        if text and text[-1] in NotationView._ACCIDENTAL_TO_SMUFL:
+            return text[:-1], text[-1]
+        return text, ""
+
+    def _accidental_glyph_info(self, acc: str, px: float) -> tuple[QPainterPath, QRectF]:
+        """
+        Returns a cached (QPainterPath, QRectF) for a Bravura accidental glyph,
+        scaled so its ink height is ACCIDENTAL_HEIGHT_RATIO times the letter's
+        cap height at `px`.
+
+        The path is translated so its ink left is 0 and its ink top aligns with
+        the letter's cap top at `px`, placing it in the same baseline coordinate
+        system as the letter.
+        """
+        key = (acc, px)
+        info = self._accidental_glyph_cache.get(key)
+        if info is None:
+            smufl = self._ACCIDENTAL_TO_SMUFL[acc]
+            ref_path = self._smufl_glyph_path(smufl, 64)
+            ref_rect = ref_path.boundingRect()
+            cap_rect = self._text_tight_rect("E", px)
+            cap_h = cap_rect.height()
+            if ref_rect.height() > 0.0 and cap_h > 0.0:
+                scale = (cap_h * ACCIDENTAL_HEIGHT_RATIO) / ref_rect.height()
+                scaled = QTransform.fromScale(scale, scale).map(ref_path)
+                srect = scaled.boundingRect()
+                dx = -srect.left()
+                dy = cap_rect.top() - srect.top()
+                path = QTransform.fromTranslate(dx, dy).map(scaled)
+                rect = path.boundingRect()
+            else:
+                path = QPainterPath()
+                rect = QRectF()
+            info = (path, rect)
+            self._accidental_glyph_cache[key] = info
+        return info
+
     def _text_advance(self, text: str, px: float) -> float:
         """Cached horizontal advance of a label string at a given pixel size."""
         key = (text, px)
         adv = self._label_advance_cache.get(key)
         if adv is None:
-            adv = self._label_metrics(px).horizontalAdvance(text)
+            letter, acc = self._split_label(text)
+            adv = self._label_metrics(px).horizontalAdvance(letter)
+            if acc:
+                _acc_path, acc_rect = self._accidental_glyph_info(acc, px)
+                adv += (px * 0.06) + acc_rect.width()
             self._label_advance_cache[key] = adv
         return adv
 
     def _text_tight_rect(self, text: str, px: float) -> QRectF:
         """
-        Cached ink bounds of a label string at a given pixel size.
+        Cached ink bounds of a label's base letter at a given pixel size.
 
-        Callers only read the geometry, never mutate it, so one shared QRectF
-        per (text, size) is safe. Both the label fit search and every centred
-        draw go through here; measuring the outline afresh each time cost more
-        than any other single call in the frame.
+        For labels carrying a musical accidental (e.g. "F♯"), this measures the
+        letter's ink rect only: the accidental is top-aligned with the letter
+        and shorter than it, so the letter's height is the label's height and
+        "F♯" gets the exact same letter size as "E".
         """
-        key = (text, px)
+        letter, _acc = self._split_label(text)
+        key = (letter, px)
         rect = self._label_tight_cache.get(key)
         if rect is None:
-            rect = QRectF(self._label_metrics(px).tightBoundingRect(text))
+            rect = QRectF(self._label_metrics(px).tightBoundingRect(letter))
             self._label_tight_cache[key] = rect
         return rect
 
     def _accidentals_renderable(self) -> bool:
         """
-        Probes once whether the label font actually contains U+266F/U+266D.
-
-        Inter's coverage of these codepoints is version dependent. Without this
-        check Qt silently font-merges from an arbitrary system font, which
-        renders inconsistently across machines.
+        Probes once whether Bravura contains the accidental glyphs U+E262,
+        U+E260, U+E263 and U+E264 used inside enhanced note labels.
 
         Uses QRawFont rather than QFontMetrics.inFont(), which reports False
         even for fonts that do contain the glyph (Bravura included).
         """
         if self._label_accidentals_ok is None:
             try:
-                raw = QRawFont.fromFont(self._label_font(self._quantize_px(16.0)))
+                raw = QRawFont.fromFont(self._smufl_font(32))
                 self._label_accidentals_ok = bool(
-                    raw.supportsCharacter(0x266F) and raw.supportsCharacter(0x266D)
+                    raw.supportsCharacter(0xE262)
+                    and raw.supportsCharacter(0xE260)
+                    and raw.supportsCharacter(0xE263)
+                    and raw.supportsCharacter(0xE264)
                 )
             except Exception:
                 self._label_accidentals_ok = False
         return self._label_accidentals_ok
 
-    def _note_label_text(self, pitch) -> str:
-        """The letter shown on a note, with an ASCII fallback for missing accidental glyphs."""
-        name = self._get_note_name(self._coerce_pitch(pitch))
+    def _note_label_text(self, pitch, spelling=None) -> str:
+        """
+        The letter shown on a note, honouring music21 `(step_letter, alter)`
+        spelling when supplied, with an ASCII fallback if Bravura accidentals
+        are unavailable.
+        """
+        name = None
+        if spelling is not None:
+            try:
+                step_letter, alter = spelling
+                step = str(step_letter).strip().upper()
+                if step:
+                    alter_int = round(float(alter))
+                    if alter_int == 0:
+                        acc = ""
+                    elif alter_int == 1:
+                        acc = "♯"
+                    elif alter_int == -1:
+                        acc = "♭"
+                    elif alter_int >= 2:
+                        acc = "𝄪"
+                    else:
+                        acc = "𝄫"
+                    name = f"{step}{acc}"
+            except (TypeError, ValueError):
+                name = None
+
+        if name is None:
+            name = self._get_note_name(self._coerce_pitch(pitch))
+
         if not self._accidentals_renderable():
-            name = name.replace("♯", "#").replace("♭", "b")
+            name = (
+                name.replace("𝄪", "x")
+                    .replace("𝄫", "bb")
+                    .replace("♯", "#")
+                    .replace("♭", "b")
+            )
         return name
 
-    # --- Capsule shape and shade caches --------------------------------------
+    # --- Capsule shape and brush caches --------------------------------------
     # A scrolling frame draws the same handful of capsule sizes over and over,
-    # in the same handful of finger colours. Rebuilding the rounded-rect path and
-    # re-deriving every shade per note per frame was pure repetition.
+    # in the same handful of finger colours. Rebuilding the rounded-rect path
+    # and brush per note per frame was pure repetition.
 
-    def _capsule_paths(self, width: float, h: float, spacing: float):
+    def _capsule_paths(self, width: float, h: float) -> QPainterPath:
         """
-        Returns (capsule_path, accent_path) for a capsule of this size, anchored
-        at the origin so the caller positions them with a translate.
-
-        accent_path is the onset band already intersected with the capsule, or
-        None when the capsule is too narrow to carry one.
+        Returns the capsule path for this size, anchored at the origin so the
+        caller positions it with a translate.
         """
         key = (round(width * 4.0), round(h * 4.0))
-        entry = self._capsule_path_cache.get(key)
-        if entry is None:
+        path = self._capsule_path_cache.get(key)
+        if path is None:
             radius = min(h / 2.0, width / 2.0)
             path = QPainterPath()
             path.addRoundedRect(QRectF(0.0, 0.0, width, h), radius, radius)
-
-            accent = None
-            if width > spacing * 0.6:
-                accent_w = max(2.0, min(width * 0.15, spacing * 0.7))
-                band = QPainterPath()
-                band.addRect(QRectF(0.0, 0.0, accent_w, h))
-                # Intersecting up front replaces a per-note setClipPath, which
-                # also forced a save/restore pair around every capsule.
-                accent = path.intersected(band)
-
-            entry = (path, accent)
-            self._capsule_path_cache[key] = entry
-        return entry
+            self._capsule_path_cache[key] = path
+        return path
 
     def _shade(self, color: QColor, factor: int) -> QColor:
         """Cached QColor.lighter/darker. factor > 100 lightens, < 100 darkens."""
@@ -811,21 +893,12 @@ class NotationView(QQuickPaintedItem):
             self._shade_cache[key] = shaded
         return shaded
 
-    def _capsule_brush(self, color: QColor, h: float, is_done: bool) -> QBrush:
-        """
-        Cached fill for a capsule: a flat brush when the note is done, otherwise
-        the subtle vertical gradient that makes it read as a physical block.
-        """
-        key = (color.rgba(), round(h * 4.0), is_done)
+    def _capsule_brush(self, color: QColor) -> QBrush:
+        """Cached flat fill brush for a capsule."""
+        key = color.rgba()
         brush = self._capsule_brush_cache.get(key)
         if brush is None:
-            if is_done:
-                brush = QBrush(color)
-            else:
-                grad = QLinearGradient(0.0, 0.0, 0.0, h)
-                grad.setColorAt(0.0, self._shade(color, 112))
-                grad.setColorAt(1.0, self._shade(color, 108))
-                brush = QBrush(grad)
+            brush = QBrush(color)
             if len(self._capsule_brush_cache) > 512:
                 self._capsule_brush_cache.clear()
             self._capsule_brush_cache[key] = brush
@@ -896,40 +969,97 @@ class NotationView(QQuickPaintedItem):
             return {'text': text, 'px': px, 'inside': True}
         return {'text': text, 'px': MIN_LABEL_PX, 'inside': False}
 
-    def _draw_label_centered(self, painter: QPainter, text: str, px: float, cx: float, cy: float, color: QColor):
+    def _label_start_x(self, text: str, px: float, x: float, cap_w: float, h: float, s: float) -> float:
         """
-        Draws a label optically centred on (cx, cy).
-
-        Uses tightBoundingRect rather than Qt.AlignCenter: note names are all
-        caps with no descenders, so alignment based on ascent/descent sits them
-        visibly low inside the capsule.
+        Horizontal start coordinate for an inside-capsule label: left-aligned
+        at ~0.45 * h from the leading edge on normal capsules, centred on
+        capsules too narrow for that inset.
         """
-        painter.setFont(self._label_font(px))
-        painter.setPen(QPen(color))
+        pad_x = self._label_pad_x(s)
+        total_w = self._text_advance(text, px)
+        left_inset = max(pad_x, h * 0.45)
+        return x + min(left_inset, max(pad_x, (cap_w - total_w) / 2.0))
 
-        tight = self._text_tight_rect(text, px)
-        tx = cx - tight.width() / 2.0 - tight.x()
+    def _label_path(self, text: str, px: float) -> QPainterPath:
+        """
+        Returns a cached QPainterPath for the full label (Inter ExtraBold letter
+        plus optional scaled Bravura accidental), anchored at the letter's
+        baseline origin (0, 0).
+
+        Filling a cached outline rather than calling drawText eliminates Qt's
+        logical-pixel glyph grid-snapping, which otherwise jitters labels by
+        1 device pixel relative to their capsules when scrolling at fractional
+        DPRs (e.g. 1.25x, 1.5x), and merges the letter and accidental into one
+        draw call.
+        """
+        key = (text, px)
+        path = self._label_path_cache.get(key)
+        if path is None:
+            letter, acc = self._split_label(text)
+            path = QPainterPath()
+            if letter:
+                path.addText(QPointF(0.0, 0.0), self._label_font(px), letter)
+            if acc:
+                acc_path, acc_rect = self._accidental_glyph_info(acc, px)
+                letter_adv = self._label_metrics(px).horizontalAdvance(letter)
+                letter_tight = self._text_tight_rect(letter, px)
+                acc_x = letter_adv + (px * 0.06)
+                acc_y = letter_tight.top() - acc_rect.top()
+                path.addPath(QTransform.fromTranslate(acc_x, acc_y).map(acc_path))
+            self._label_path_cache[key] = path
+        return path
+
+    def _draw_label_parts(self, painter: QPainter, text: str, px: float,
+                          tx: float, ty: float, color: QColor):
+        """
+        Draws the cached Inter ExtraBold letter + optional Bravura accidental
+        outline at baseline origin (tx, ty).
+        """
+        path = self._label_path(text, px)
+        painter.save()
+        try:
+            painter.translate(tx, ty)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(color))
+            painter.drawPath(path)
+        finally:
+            painter.restore()
+
+    def _draw_label_in_capsule(self, painter: QPainter, text: str, px: float,
+                               x: float, cap_w: float, cy: float, h: float,
+                               s: float, color: QColor):
+        """
+        Draws a note label inside its capsule: left-aligned on normal capsules
+        (centred on narrow ones), letter optically centred vertically on `cy`
+        via its tight rect, and any musical accidental top-aligned to its right.
+        """
+        letter, _acc = self._split_label(text)
+        start_x = self._label_start_x(text, px, x, cap_w, h, s)
+        tight = self._text_tight_rect(letter, px)
         ty = cy - tight.height() / 2.0 - tight.y()
-        painter.drawText(QPointF(tx, ty), text)
+        self._draw_label_parts(painter, text, px, start_x, ty, color)
 
     def _draw_outside_label(self, painter: QPainter, text: str, px: float, cx: float, cy: float, color: QColor):
         """
-        Draws a label outside the capsule with a paper-coloured halo so it stays
-        readable over staff lines, ledger lines and neighbouring capsules.
+        Draws a label outside the capsule with a backdrop-coloured halo so it
+        stays readable over staff lines, ledger lines and neighbouring capsules.
+        Uses the same Inter letter + Bravura accidental path as inside labels so
+        Qt never borrows ♯/♭ from an arbitrary system font.
         """
-        painter.setFont(self._label_font(px))
-
-        tight = self._text_tight_rect(text, px)
-        tx = cx - tight.width() / 2.0 - tight.x()
+        letter, acc = self._split_label(text)
+        tight = self._text_tight_rect(letter, px)
+        if acc:
+            total_w = self._text_advance(text, px)
+            tx = cx - total_w / 2.0
+        else:
+            tx = cx - tight.width() / 2.0 - tight.x()
         ty = cy - tight.height() / 2.0 - tight.y()
 
-        halo = QColor(PAPER_COLOR)
-        painter.setPen(QPen(halo))
+        halo = QColor(ENHANCED_BG if self._notation_style != "traditional" else PAPER_COLOR)
         for dx, dy in ((-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)):
-            painter.drawText(QPointF(tx + dx, ty + dy), text)
+            self._draw_label_parts(painter, text, px, tx + dx, ty + dy, halo)
 
-        painter.setPen(QPen(color))
-        painter.drawText(QPointF(tx, ty), text)
+        self._draw_label_parts(painter, text, px, tx, ty, color)
 
     def _place_outside_label(self, placed: list, cx: float, cy: float, w: float, h: float, above: bool) -> float:
         """
@@ -988,7 +1118,14 @@ class NotationView(QQuickPaintedItem):
                             # few pixels of the pane's bottom edge.
                             y = ref_y + (s * 3.5)
 
-                        bar_offset = -s * 1.5 if note.get('is_barline') else 0.0
+                        if note.get('is_barline'):
+                            bar_offset = (
+                                -s * 1.5
+                                if self._notation_style == "traditional"
+                                else -self._capsule_gap(s) / 2.0
+                            )
+                        else:
+                            bar_offset = 0.0
 
                         layout_results[original_index] = {
                             'note': note,
@@ -1096,6 +1233,8 @@ class NotationView(QQuickPaintedItem):
         traditional = self._notation_style == "traditional"
         capsule_h = s * CAPSULE_HEIGHT_RATIO
         max_span = 0.0
+        has_barlines = False
+        has_beat0_barline = False
 
         for entry in layout:
             if entry is None:
@@ -1108,7 +1247,11 @@ class NotationView(QQuickPaintedItem):
             else:
                 is_glyph = (note.get('is_rest') or note.get('is_barline')
                             or note.get('is_time_sig') or note.get('is_dynamic'))
-                label = None if is_glyph else self._note_label_text(note.get('pitch', 60))
+                label = (
+                    None
+                    if is_glyph
+                    else self._note_label_text(note.get('pitch', 60), note.get('spelling'))
+                )
                 cap_w = self._capsule_width(note, ppb, s, label)
                 plan = None if label is None else self._plan_note_label(label, cap_w, capsule_h, s)
 
@@ -1120,6 +1263,10 @@ class NotationView(QQuickPaintedItem):
             # start_beat/startBeat and duration_beats/durationBeats aliases.
             entry['start_beat'] = self._as_float(
                 note.get('start_beat', note.get('startBeat', 0.0)), 0.0)
+            if note.get('is_barline'):
+                has_barlines = True
+                if abs(entry['start_beat']) < 1e-4:
+                    has_beat0_barline = True
             span = self._as_float(
                 note.get('duration_beats', note.get('durationBeats', 1)), 1.0)
             entry['duration'] = span
@@ -1134,6 +1281,8 @@ class NotationView(QQuickPaintedItem):
             # silently dropped anything longer than that (a tied whole note in a
             # slow piece) the moment its onset left the window.
             'max_span': max_span,
+            'has_barlines': has_barlines,
+            'has_beat0_barline': has_beat0_barline,
         }
         self._layout_caches[kind] = cached
         return cached
@@ -1192,6 +1341,16 @@ class NotationView(QQuickPaintedItem):
         note_start_x = width * 0.28
         ppb = width * 0.10
         
+        is_traditional = self._notation_style == "traditional"
+
+        # Step 1.5: Enhanced backdrop & white staff bands (Traditional stays transparent
+        # over the QML #fcfcfc paper background).
+        if not is_traditional:
+            painter.fillRect(rect, QColor(ENHANCED_BG))
+            staff_fill = QColor(ENHANCED_STAFF_FILL)
+            painter.fillRect(QRectF(0.0, treble_cy - 2.0 * s, width, 4.0 * s), staff_fill)
+            painter.fillRect(QRectF(0.0, bass_cy - 2.0 * s, width, 4.0 * s), staff_fill)
+
         # Step 2: Establish the 5-line staff foundations
         self._draw_staff_lines(painter, width, treble_cy, s)
         self._draw_staff_lines(painter, width, bass_cy, s)
@@ -1199,31 +1358,39 @@ class NotationView(QQuickPaintedItem):
         # Step 3: Instantiate Clefs using strictly scaled QFont metrics
         clef_font = self._smufl_font(int(s * 4.0))
         painter.setFont(clef_font)
-        painter.setPen(QPen(QColor("#222222")))
-        g4_y = treble_cy + s 
-        painter.drawText(int(width * 0.04), int(g4_y), self.GLYPH_TREBLE_CLEF)
-        f3_y = bass_cy - s 
-        painter.drawText(int(width * 0.04), int(f3_y), self.GLYPH_BASS_CLEF)
+        g4_y = treble_cy + s
+        f3_y = bass_cy - s
+        if is_traditional:
+            painter.setPen(QPen(QColor("#222222")))
+            painter.drawText(int(width * 0.04), int(g4_y), self.GLYPH_TREBLE_CLEF)
+            painter.drawText(int(width * 0.04), int(f3_y), self.GLYPH_BASS_CLEF)
+        else:
+            clef_x = max(8.0, min(width * 0.022, s * 0.9))
+            painter.setPen(QPen(QColor(ENHANCED_CLEF_COLOR)))
+            painter.drawText(QPointF(clef_x, g4_y), self.GLYPH_TREBLE_CLEF)
+            painter.drawText(QPointF(clef_x, f3_y), self.GLYPH_BASS_CLEF)
 
         # Step 4: Contextual routing based on simulation phase
         painter.save()
         content_rect = QRectF(width * 0.15, 0, width * 0.85, height)
         painter.setClipRect(content_rect)
 
-        # Draw static time signature header next to key signature
-        header_ts = (4, 4)
-        for item in self._scrolling_notes:
-            if item.get("is_time_sig"):
-                header_ts = (item.get("numerator", 4), item.get("denominator", 4))
-                break
-        key_count = abs(self._song_key_sharps) if (self._song_key_sharps != 0 and self._notation_style == "traditional") else 0
         # The signature block hangs a fixed number of staff spaces left of the
         # first note. On a tall, narrow pane that offset outgrows the gap and
         # would put the signature on top of the clef and outside content_rect,
         # so it is floored just right of both.
         sig_x = max(width * 0.16, note_start_x - (s * 5.0))
-        ts_x = sig_x + (key_count * s * 0.8) + (s * 1.5 if key_count > 0 else 0)
-        self._draw_time_signature(painter, ts_x, header_ts[0], header_ts[1], treble_cy, bass_cy, s, QColor("#222222"))
+
+        # Draw static time signature header next to key signature (Traditional only).
+        if is_traditional:
+            header_ts = (4, 4)
+            for item in self._scrolling_notes:
+                if item.get("is_time_sig"):
+                    header_ts = (item.get("numerator", 4), item.get("denominator", 4))
+                    break
+            key_count = abs(self._song_key_sharps) if self._song_key_sharps != 0 else 0
+            ts_x = sig_x + (key_count * s * 0.8) + (s * 1.5 if key_count > 0 else 0)
+            self._draw_time_signature(painter, ts_x, header_ts[0], header_ts[1], treble_cy, bass_cy, s, QColor("#222222"))
 
         # Draw translucent loop shading behind staff/notes if A/B loop bounds are active
         if self._loop_start_beat >= 0 and self._loop_end_beat > self._loop_start_beat:
@@ -1569,11 +1736,14 @@ class NotationView(QQuickPaintedItem):
             clusters (dict): Layout elements grouped by temporal location and staff.
             s (float): Fundamental staff space unit.
         """
-        ledger_weight = max(1.0, s * 0.16)
-        # A softer ledger in enhanced mode: the line runs behind a wide coloured
-        # capsule and only its ends show, so near-black reads as a stray nub
-        # rather than a staff-line extension.
-        ledger_color = QColor("#111111") if self._notation_style == "traditional" else QColor("#6E6E6E")
+        if self._notation_style == "traditional":
+            ledger_weight = max(1.0, s * 0.16)
+            ledger_color = QColor("#111111")
+            snap_ledger = False
+        else:
+            ledger_weight = max(1.0, min(1.4, s * 0.065))
+            ledger_color = QColor("#2B2B2B")
+            snap_ledger = ledger_weight <= 1.25
         painter.setPen(QPen(ledger_color, ledger_weight, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
         
         # Step 1: Isolate temporal cluster requirements
@@ -1612,10 +1782,19 @@ class NotationView(QQuickPaintedItem):
             # Enhanced capsules can be far wider than a SMuFL notehead, so the
             # ledger has to span the block or a long low note ends up sitting on
             # a 22px stub. Traditional keeps the notehead-sized ledger.
-            caps = [l for l in cluster if l.get('cap_w')]
+            caps = [
+                l for l in cluster
+                if l.get('cap_w')
+                and not (
+                    l['note'].get('is_barline')
+                    or l['note'].get('is_time_sig')
+                    or l['note'].get('is_dynamic')
+                    or l['note'].get('is_rest')
+                )
+            ]
             if self._notation_style != "traditional" and caps:
-                left = min(l['x'] + l['notehead_offset_x'] for l in caps) - s * 0.5
-                right = max(l['x'] + l['notehead_offset_x'] + l['cap_w'] for l in caps) + s * 0.5
+                left = min(l['x'] + l['notehead_offset_x'] for l in caps) - s * 0.35
+                right = max(l['x'] + l['notehead_offset_x'] + l['cap_w'] for l in caps) + s * 0.35
                 if right - left > ledger_w:
                     ledger_center_x = (left + right) / 2.0
                     ledger_w = right - left
@@ -1623,6 +1802,8 @@ class NotationView(QQuickPaintedItem):
             # Step 6: Render unified ledgers
             for step in valid_steps:
                 ly = ref_y - (step * s / 2.0)
+                if snap_ledger:
+                    ly = round(ly) + 0.5
                 painter.drawLine(QPointF(ledger_center_x - ledger_w / 2, ly),
                                  QPointF(ledger_center_x + ledger_w / 2, ly))
 
@@ -1714,6 +1895,21 @@ class NotationView(QQuickPaintedItem):
         if self._notation_style == "traditional":
             self._render_stems(painter, clusters, s, current_beat)
             self._render_tuplet_brackets(painter, layout_data, s)
+        else:
+            # Grand-staff barlines behind ledgers and capsules at full opacity.
+            painter.setOpacity(1.0)
+            bar_w = max(1.8, min(2.6, s * 0.12))
+            painter.setPen(QPen(QColor(ENHANCED_BARLINE_COLOR), bar_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+            bar_top = treble_y - 2.0 * s
+            bar_bottom = bass_y + 2.0 * s
+            if cache['has_barlines'] and not cache['has_beat0_barline']:
+                opening_x = offset_x - self._capsule_gap(s) / 2.0
+                if -100.0 <= opening_x <= right_limit:
+                    painter.drawLine(QPointF(opening_x, bar_top), QPointF(opening_x, bar_bottom))
+            for layout in layout_data:
+                if layout['note'].get('is_barline'):
+                    bx = layout['x']
+                    painter.drawLine(QPointF(bx, bar_top), QPointF(bx, bar_bottom))
 
         painter.setOpacity(1.0)
         self._render_ledgers(painter, clusters, s)
@@ -1750,8 +1946,8 @@ class NotationView(QQuickPaintedItem):
                     color = QColor(DONE_GREY)
                     is_done = True
                 elif state == "miss":
-                    color = QColor("#F44336")
-                    opacity = 0.4
+                    color = QColor(MISS_COLOR)
+                    opacity = 0.4 if self._notation_style == "traditional" else 0.88
                     is_miss = True
                 else:
                     dist = start_beat - current_beat
@@ -1849,8 +2045,8 @@ class NotationView(QQuickPaintedItem):
                 )
         else:
             if note_data.get("is_time_sig"):
-                if start_beat > 0.0:
-                    self._draw_time_signature(painter, layout['x'], note_data.get("numerator", 4), note_data.get("denominator", 4), treble_y, bass_y, s, color)
+                # Metre changes are deliberately hidden in Enhanced mode.
+                pass
             elif note_data.get("is_dynamic"):
                 d_mark = note_data.get("mark", "p")
                 d_color = QColor(DONE_GREY) if current_beat >= start_beat else color
@@ -1869,16 +2065,18 @@ class NotationView(QQuickPaintedItem):
                         outside_labels=outside_labels,
                         above=layout['ref_y'] == treble_y,
                         plan=layout.get('label_plan'),
+                        spelling=note_data.get('spelling'),
                     )
 
     def _draw_enhanced_note(self, painter: QPainter, x: float, y: float, pitch: int, width: float,
                             spacing: float, color: QColor, is_active: bool = False,
                             is_miss: bool = False, is_done: bool = False,
                             outside_labels: list | None = None, above: bool = True,
-                            plan: dict | None = None):
+                            plan: dict | None = None, spelling=None):
         """
         Draws a pedagogical duration capsule: position encodes pitch, width
-        encodes duration, fill encodes fingering, and the letter names the note.
+        encodes duration, flat fill encodes fingering, and the left-aligned
+        ExtraBold letter names the note.
 
         Geometry is float throughout so the rounded ends stay smooth under the
         antialiasing enabled in paint(); the previous implementation cast to int
@@ -1894,10 +2092,7 @@ class NotationView(QQuickPaintedItem):
         rect = QRectF(x, top, width, h)
         radius = min(h / 2.0, width / 2.0)
 
-        # The capsule and its onset accent are the same two shapes on every note
-        # of a given width, so they are built once and drawn under a translate.
-        # Both are anchored at the origin; see _capsule_paths.
-        path, accent_path = self._capsule_paths(width, h, spacing)
+        path = self._capsule_paths(width, h)
 
         # save/restore rather than a translate and its inverse: the caller draws
         # each note inside a try/except, so an unwound transform would otherwise
@@ -1906,66 +2101,50 @@ class NotationView(QQuickPaintedItem):
         try:
             painter.translate(x, top)
 
-            # Fill: a subtle vertical gradient reads as a physical block without
-            # looking glossy. Completed notes stay flat so they recede.
+            # Flat saturated fill — clean backdrop so the note letter reads first.
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(self._capsule_brush(color, h, is_done))
+            painter.setBrush(self._capsule_brush(color))
             painter.drawPath(path)
 
-            # Onset accent: a brighter band on the leading edge marks the moment
-            # to strike. Pre-intersected with the capsule so it follows the
-            # rounded cap without a per-note setClipPath, which was costing more
-            # than every other capsule operation combined.
-            if accent_path is not None and not is_done:
-                painter.setBrush(QBrush(self._shade(color, 126)))
-                painter.drawPath(accent_path)
-
-            # Rim: separates neighbouring capsules and defines the edge against
-            # staff lines showing through.
-            rim_color = QColor("#F44336") if is_miss else self._shade(color, 135)
-            rim_weight = 1.5 if is_miss else 1.0
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(rim_color, rim_weight))
-            painter.drawPath(path)
-
-            # Active ring: the note under the playhead reads instantly.
+            # Soft halo on the active note under the playhead.
             if is_active:
                 ring = QColor(self._shade(color, 140))
-                ring.setAlpha(128)
-                painter.setPen(QPen(ring, 2.0))
+                ring.setAlpha(96)
+                painter.setPen(QPen(ring, 1.5))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRoundedRect(
-                    QRectF(-2.0, -2.0, width + 4.0, h + 4.0), radius + 2.0, radius + 2.0
+                    QRectF(-1.5, -1.5, width + 3.0, h + 3.0), radius + 1.5, radius + 1.5
                 )
         finally:
             painter.restore()
 
         # Label. Drawn at full opacity even on missed notes, whose capsule is
-        # deliberately faded — the letter must never fade with it.
+        # slightly translucent — the letter must never fade with it.
         if plan is None:
-            plan = self._plan_note_label(self._note_label_text(pitch), width, h, spacing)
+            plan = self._plan_note_label(self._note_label_text(pitch, spelling), width, h, spacing)
         prev_opacity = painter.opacity()
         painter.setOpacity(1.0)
 
         if plan['inside']:
-            fill_for_contrast = color if not is_miss else QColor("#F44336")
-            self._draw_label_centered(
+            fill_for_contrast = color if not is_miss else QColor(MISS_COLOR)
+            self._draw_label_in_capsule(
                 painter, plan['text'], plan['px'],
-                rect.center().x(), rect.center().y(),
+                x, width, rect.center().y(), h, spacing,
                 label_color_for(fill_for_contrast),
             )
         else:
             tight = self._text_tight_rect(plan['text'], plan['px'])
+            label_w = max(tight.width(), self._text_advance(plan['text'], plan['px']))
             gap = h / 2.0 + tight.height() / 2.0 + 2.0
             cy = y - gap if above else y + gap
             if outside_labels is not None:
                 cy = self._place_outside_label(
-                    outside_labels, rect.left() + tight.width() / 2.0, cy,
-                    tight.width(), tight.height(), above,
+                    outside_labels, rect.left() + label_w / 2.0, cy,
+                    label_w, tight.height(), above,
                 )
             self._draw_outside_label(
                 painter, plan['text'], plan['px'],
-                rect.left() + tight.width() / 2.0, cy,
+                rect.left() + label_w / 2.0, cy,
                 QColor(DARK_LABEL) if is_done else color.darker(125),
             )
 
@@ -1986,7 +2165,7 @@ class NotationView(QQuickPaintedItem):
 
         # Visible enough to read as a deliberate silence, quiet enough that it
         # never competes with the notes around it.
-        painter.setBrush(QBrush(QColor(0, 0, 0, 46)))
+        painter.setBrush(QBrush(QColor(0, 0, 0, 28)))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(rect, radius, radius)
 
@@ -2102,8 +2281,8 @@ class NotationView(QQuickPaintedItem):
 
             # Static targets have no duration, so the capsule is a fixed width —
             # but still never narrower than its own label needs.
-            base_cap_w = s * 3.0 if is_pentascale else (s * 2.5)
-            label = self._note_label_text(pitch)
+            base_cap_w = s * 3.0 if is_pentascale else (s * 3.5)
+            label = self._note_label_text(pitch, spelling)
             cap_w = max(base_cap_w, self._text_advance(label, MIN_LABEL_PX) + 2 * self._label_pad_x(s))
 
             layout_data.append({
@@ -2153,6 +2332,7 @@ class NotationView(QQuickPaintedItem):
                         is_active=bool(layout['note'].get('is_current', True)),
                         outside_labels=outside_labels,
                         above=layout['ref_y'] == treble_cy,
+                        spelling=layout['note'].get('spelling'),
                     )
             except Exception:
                 self._log_paint_error("static target")
@@ -2162,11 +2342,21 @@ class NotationView(QQuickPaintedItem):
 
     def _draw_staff_lines(self, painter: QPainter, width: float, center_y: float, spacing: float):
         """Renders the core 5 horizontal paths for the target staff block."""
-        weight = max(1.0, spacing * 0.10)
-        painter.setPen(QPen(QColor("#222222"), weight, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
-        for i in range(-2, 3):
-            y = center_y + (i * spacing)
-            painter.drawLine(0, int(y), int(width), int(y))
+        if self._notation_style == "traditional":
+            weight = max(1.0, spacing * 0.10)
+            painter.setPen(QPen(QColor("#222222"), weight, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+            for i in range(-2, 3):
+                y = center_y + (i * spacing)
+                painter.drawLine(0, int(y), int(width), int(y))
+        else:
+            weight = max(1.0, min(1.4, spacing * 0.065))
+            painter.setPen(QPen(QColor(ENHANCED_LINE_COLOR), weight, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+            snap = weight <= 1.25
+            for i in range(-2, 3):
+                y = center_y + (i * spacing)
+                if snap:
+                    y = round(y) + 0.5
+                painter.drawLine(QPointF(0.0, y), QPointF(width, y))
 
     def _draw_key_signature(self, painter: QPainter, start_x: float, treble_cy: float, bass_cy: float, s: float):
         if self._song_key_sharps == 0 or self._notation_style != "traditional":

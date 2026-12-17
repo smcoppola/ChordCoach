@@ -10,8 +10,10 @@ placed and always legible, across pane sizes and note durations.
 import pytest
 
 from ui.notation_view import (
+    ACCIDENTAL_HEIGHT_RATIO,
     CAPSULE_HEIGHT_RATIO,
     MIN_LABEL_PX,
+    MISS_COLOR,
     NotationView,
     STAFF_SEPARATION_SPACES,
     STAFF_SPACE_RATIO,
@@ -19,11 +21,11 @@ from ui.notation_view import (
     label_color_for,
     relative_luminance,
 )
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFontInfo
 
-# WCAG AA for large text. The capsule letter is Inter Bold at roughly 1.1x the
-# capsule height, which clears the large-text size threshold at every pane size
-# the app supports, so 3.0 is the applicable bar rather than 4.5.
+# WCAG AA for large text. The capsule letter is Inter ExtraBold at roughly 1.1x
+# the capsule height, which clears the large-text size threshold at every pane
+# size the app supports, so 3.0 is the applicable bar rather than 4.5.
 MIN_LARGE_TEXT_CONTRAST = 3.0
 
 # Every capsule fill the renderer can produce, built from the live palette so a
@@ -33,7 +35,7 @@ _ALL_FILLS = dict(
     **{
         "monochrome": "#555555",
         "completed": "#888888",
-        "miss": "#F44336",
+        "miss": MISS_COLOR,
         "monochrome active": "#111111",
     },
 )
@@ -42,14 +44,11 @@ _ALL_FILLS = dict(
 # Listed rather than quietly dropped from the check, so the trade-off stays
 # visible and no new colour can join them by accident.
 ACCEPTED_BELOW_BAR = {
-    # ~1.7:1. The index finger's yellow is part of the finger-colour mapping
-    # learners memorise, and darkening it enough for white text turns it orange.
+    # ~1.83:1. The index finger's amber is part of the finger-colour mapping
+    # learners memorise, and darkening it enough for white text turns it muddy.
     # Kept as-is by explicit decision; the letter stays readable in practice
-    # because it is bold and large against a saturated ground.
-    "#FFB300": "index-finger amber, kept for finger-colour recognition",
-    # ~2.9:1, fractionally under. These are notes the playhead has already
-    # passed, where the letter is reference rather than guidance.
-    "#888888": "completed/hit notes, marginally under the bar",
+    # because it is ExtraBold and large against a saturated flat fill.
+    "#FFB000": "index-finger amber, kept for finger-colour recognition",
 }
 
 # Pane sizes span a small windowed pane through a 4K-ish full screen.
@@ -57,8 +56,8 @@ PANE_WIDTHS = [600, 900, 1400, 2400]
 PANE_HEIGHTS = [300, 450, 700]
 # 32nd through whole note.
 DURATIONS = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0]
-# One- and two-character names, covering the accidental glyphs.
-LABELS = ["C", "F♯", "E♭", "B"]
+# One- and two-character names, covering single and double accidental glyphs.
+LABELS = ["C", "F♯", "E♭", "F𝄪", "B𝄫", "B"]
 
 
 @pytest.fixture
@@ -247,14 +246,13 @@ def test_capsule_width_survives_malformed_duration(view):
 
 def _worst_case_contrast(hex_fill: str) -> float:
     """
-    Contrast of the label against the lightest part of the capsule.
+    Contrast of the label against the flat capsule fill.
 
-    The fill is a vertical gradient running from lighter(112) to darker(108),
-    so the top of the capsule is where a white letter is hardest to read. Testing
-    the flat colour would pass fills that are marginal in the places that matter.
+    Enhanced capsules use a uniform flat fill (no vertical gradient), so the
+    contrast ratio is the same everywhere behind the letter.
     """
     fill = QColor(hex_fill)
-    return contrast_ratio(fill.lighter(112), label_color_for(fill))
+    return contrast_ratio(fill, label_color_for(fill))
 
 
 @pytest.mark.parametrize("name,hex_fill", sorted(_ALL_FILLS.items()))
@@ -264,7 +262,7 @@ def test_every_fill_carries_its_label(view, name, hex_fill):
     each must be dark enough to carry white text.
 
     The bar is the WCAG large-text threshold, which these labels qualify for —
-    Inter Bold at roughly 1.1x the capsule height. Fills held below it on
+    Inter ExtraBold at roughly 1.1x the capsule height. Fills held below it on
     purpose are listed in ACCEPTED_BELOW_BAR with the reason.
     """
     if hex_fill in ACCEPTED_BELOW_BAR:
@@ -272,8 +270,8 @@ def test_every_fill_carries_its_label(view, name, hex_fill):
 
     ratio = _worst_case_contrast(hex_fill)
     assert ratio >= MIN_LARGE_TEXT_CONTRAST, (
-        f"{name} ({hex_fill}) carries white text at only {ratio:.2f}:1 at the "
-        f"light end of its gradient; needs {MIN_LARGE_TEXT_CONTRAST}:1"
+        f"{name} ({hex_fill}) carries white text at only {ratio:.2f}:1 on its "
+        f"flat fill; needs {MIN_LARGE_TEXT_CONTRAST}:1"
     )
 
 
@@ -325,10 +323,8 @@ def test_contrast_ratio_endpoints():
 
 def test_green_and_blue_stay_dark_enough_for_white(view):
     """
-    Pins the two colours that were darkened specifically to carry a white label.
-
-    Green and blue are the Material 700 shades rather than 500 for this reason;
-    reverting either to a lighter shade fails here.
+    Pins the thumb green and ring blue colours so neither drifts too light
+    to carry a white ExtraBold label at the WCAG large-text bar.
     """
     for finger, name in (("1", "green"), ("4", "blue")):
         hex_fill = view._pedagogical_colors[finger]
@@ -374,7 +370,118 @@ def test_note_label_text_covers_all_pitch_classes(view):
 
 
 def test_accidental_fallback_is_ascii_when_glyphs_missing(view, monkeypatch):
-    """If the label font lacks ♯/♭, names degrade to ASCII rather than tofu."""
+    """If Bravura lacks accidental glyphs, names degrade to ASCII rather than tofu."""
     monkeypatch.setattr(view, "_accidentals_renderable", lambda: False)
     assert view._note_label_text(61) == "C#"
     assert view._note_label_text(63) == "Eb"
+    assert view._note_label_text(67, ("F", 2)) == "Fx"
+    assert view._note_label_text(69, ("B", -2)) == "Bbb"
+
+
+def test_accidentals_renderable_with_bundled_bravura(view):
+    """With bundled Bravura loaded, all four SMuFL accidentals must probe renderable."""
+    assert view._accidentals_renderable() is True
+
+
+def test_note_label_text_honours_spelling(view):
+    """music21 (step_letter, alter) spelling overrides the default pitch-class table."""
+    assert view._note_label_text(63, ("D", 1)) == "D♯"
+    assert view._note_label_text(63, ("E", -1)) == "E♭"
+    assert view._note_label_text(65, ("F", 0)) == "F"
+    assert view._note_label_text(67, ("F", 2)) == "F𝄪"
+    assert view._note_label_text(69, ("B", -2)) == "B𝄫"
+    # Float alter values from music21 are accepted.
+    assert view._note_label_text(63, ("D", 1.0)) == "D♯"
+    assert view._note_label_text(63, ("E", -1.0)) == "E♭"
+    assert view._note_label_text(65, ("F", 0.0)) == "F"
+    # Omitting spelling falls back to the pitch-class table.
+    assert view._note_label_text(63) == "E♭"
+    assert view._note_label_text(61) == "C♯"
+
+
+@pytest.mark.parametrize("width", PANE_WIDTHS)
+@pytest.mark.parametrize("height", PANE_HEIGHTS)
+@pytest.mark.parametrize("duration", DURATIONS)
+def test_sharp_label_gets_same_letter_size_as_natural(view, width, height, duration):
+    """
+    Height fitting measures the letter alone, so 'F♯' gets the exact same letter
+    size as 'E' whenever both fit inside and the capsule is wide enough for 'F♯'.
+    """
+    s, ppb = _geometry(width, height)
+    h = s * CAPSULE_HEIGHT_RATIO
+    cap_w_e = view._capsule_width({"duration_beats": duration}, ppb, s, "E")
+    cap_w_f = view._capsule_width({"duration_beats": duration}, ppb, s, "F♯")
+
+    plan_e = view._plan_note_label("E", cap_w_e, h, s)
+    plan_f = view._plan_note_label("F♯", cap_w_f, h, s)
+
+    if not (plan_e["inside"] and plan_f["inside"]):
+        pytest.skip("outside placement at this pane height")
+
+    avail_w_f = cap_w_f - 2 * view._label_pad_x(s)
+    if duration >= 1.0:
+        assert plan_f["px"] == plan_e["px"], (
+            f"quarter+ note shrank F♯ ({plan_f['px']}px) vs E ({plan_e['px']}px) "
+            f"at {width}x{height} d={duration}"
+        )
+    elif view._text_advance("F♯", plan_e["px"]) <= avail_w_f:
+        assert plan_f["px"] == plan_e["px"], (
+            f"F♯ ({plan_f['px']}px) differed from E ({plan_e['px']}px) despite "
+            f"sufficient width at {width}x{height} d={duration}"
+        )
+
+
+@pytest.mark.parametrize("acc", ["♯", "♭", "𝄪", "𝄫"])
+@pytest.mark.parametrize("px", [12.0, 18.0, 25.0, 34.0])
+def test_accidental_stays_inside_letter_cap_height(view, acc, px):
+    """
+    Each Bravura accidental is scaled to ACCIDENTAL_HEIGHT_RATIO of the letter's
+    cap height and top-aligned so it never protrudes above or below the letter.
+    """
+    letter_tight = view._text_tight_rect("E", px)
+    _path, acc_rect = view._accidental_glyph_info(acc, px)
+
+    assert acc_rect.top() >= letter_tight.top() - 1e-4, (
+        f"accidental {acc} top {acc_rect.top():.2f} rises above letter top "
+        f"{letter_tight.top():.2f} at {px}px"
+    )
+    assert acc_rect.bottom() <= letter_tight.bottom() + 1e-4, (
+        f"accidental {acc} bottom {acc_rect.bottom():.2f} drops below letter bottom "
+        f"{letter_tight.bottom():.2f} at {px}px"
+    )
+    expected_h = letter_tight.height() * ACCIDENTAL_HEIGHT_RATIO
+    assert acc_rect.height() == pytest.approx(expected_h, rel=0.05), (
+        f"accidental {acc} height {acc_rect.height():.2f} != {expected_h:.2f} at {px}px"
+    )
+
+
+def test_label_start_x_left_aligned_on_normal_and_centered_on_narrow_capsule(view):
+    """Normal capsules left-align at ~0.45*h; narrow capsules fall back to centred."""
+    s, ppb = _geometry(1400, 450)
+    h = s * CAPSULE_HEIGHT_RATIO
+    x = 100.0
+    pad_x = view._label_pad_x(s)
+    left_inset = max(pad_x, h * 0.45)
+
+    # Normal quarter note: wide enough for left alignment.
+    normal_w = view._capsule_width({"duration_beats": 1.0}, ppb, s, "F♯")
+    plan = view._plan_note_label("F♯", normal_w, h, s)
+    start_normal = view._label_start_x("F♯", plan["px"], x, normal_w, h, s)
+    assert start_normal == pytest.approx(x + left_inset, abs=1e-6)
+
+    # Narrow capsule: too narrow for left_inset, so horizontally centred.
+    total_w = view._text_advance("F♯", MIN_LABEL_PX)
+    narrow_w = total_w + 2 * pad_x + 2.0
+    assert (narrow_w - total_w) / 2.0 < left_inset
+    start_narrow = view._label_start_x("F♯", MIN_LABEL_PX, x, narrow_w, h, s)
+    assert start_narrow == pytest.approx(x + (narrow_w - total_w) / 2.0, abs=1e-6)
+
+
+def test_label_font_resolves_to_extrabold(view):
+    """With bundled fonts loaded, the label font must resolve to weight >= 800."""
+    font = view._label_font(24.0)
+    info = QFontInfo(font)
+    assert info.weight() >= 800, (
+        f"expected ExtraBold (>= 800), got family={info.family()!r} "
+        f"style={info.styleName()!r} weight={info.weight()}"
+    )

@@ -15,13 +15,13 @@ Rectangle {
 
     function getColorForFinger(finger) {
         if (!finger) return "#00BCD4"; // Cyan for target with no finger assigned
-        // Standard pedagogical colors: Thumb=Green, Index=Yellow, Middle=Purple, Ring=Blue, Little=Red
+        // Pedagogical 5-finger palette — synced with NotationView._pedagogical_colors
         var colors = {
-            1: "#4CAF50",
-            2: "#FFD600",
-            3: "#9C27B0",
-            4: "#2196F3",
-            5: "#F44336"
+            1: "#1E9D64",
+            2: "#FFB000",
+            3: "#7448FF",
+            4: "#2E86F5",
+            5: "#EB4966"
         };
         return colors[finger] || "#00BCD4";
     }
